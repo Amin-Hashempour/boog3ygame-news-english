@@ -228,21 +228,31 @@ class ParserTests(unittest.TestCase):
 
     @patch("server.GAME_INFORMER_DEFAULTS", new=(0.0, None))
     @patch("server.request_image_transport")
-    def test_game_informer_rejects_site_default_with_opaque_filename(self, request):
+    def test_game_informer_falls_back_to_existing_feed_image(self, request):
+        base = "https://gameinformer.com"
         listing = server.SOURCES["GI"]["url"]
         article = listing + "/example"
         generic = "/assets/7a4e46.jpg"
         def respond(url, **kwargs):
             if url == article:
                 return f'<meta property="og:image" content="{generic}?width=640">'.encode(), "text/html"
-            self.assertEqual(url, listing)
-            return f'<meta property="og:image" content="{generic}?width=1200">'.encode(), "text/html"
+            if url == listing:
+                return f'<meta property="og:image" content="{generic}?width=1200">'.encode(), "text/html"
+            self.assertEqual(url, base + generic)
+            return b"\xff\xd8\xfffeed image", "image/jpeg"
         request.side_effect = respond
         with tempfile.TemporaryDirectory() as directory, patch.object(server, "IMAGE_FILES", Path(directory)):
-            with self.assertRaisesRegex(server.ImageFetchError, "did not provide an article image"):
-                server.get_story_image(article)
-            self.assertEqual(list(Path(directory).iterdir()), [])
-        self.assertEqual([call.args[0] for call in request.call_args_list], [article, listing])
+            self.assertEqual(server.get_story_image(article, base + generic)[0], b"\xff\xd8\xfffeed image")
+        self.assertEqual([call.args[0] for call in request.call_args_list], [article, listing, base + generic])
+
+    def test_game_informer_proxy_keeps_feed_fallback(self):
+        article = "https://gameinformer.com/news/example"
+        fallback = "https://gameinformer.com/assets/fallback.jpg"
+        item = {"url": article, "image": fallback, "imageAlternates": []}
+        server.add_image_proxies([item])
+        query = server.parse_qs(server.urlsplit(item["image"]).query)
+        self.assertEqual(item["originalImage"], fallback)
+        self.assertEqual(query["image"], [fallback])
 
     @patch("server.request_standard_image_transport", side_effect=server.ImageFetchError("HTTP 403"))
     @patch("server.request_browser_image", return_value=(b"image", "image/jpeg"))

@@ -573,11 +573,7 @@ def crawl_source(code: str, known_ids: set[str]) -> tuple[str, dict]:
 def add_image_proxies(items: list[dict]) -> list[dict]:
     for item in items:
         original = item.get("originalImage") or item.get("image", "")
-        if requires_article_image(item["url"]):
-            original = ""
-            alternatives = []
-        else:
-            alternatives = image_candidates([original, *item.get("imageAlternates", [])], item["url"])
+        alternatives = image_candidates([original, *item.get("imageAlternates", [])], item["url"])
         item["originalImage"] = original
         item["imageAlternates"] = alternatives
         query = [("article", item["url"]), ("image", original)]
@@ -701,7 +697,7 @@ def store_image_file(cache_file: Path, data: bytes):
 def get_story_image(article: str, hint: str = "", alternates=()) -> tuple[bytes, str]:
     source_for_article(article)
     article_only = requires_article_image(article)
-    cache_identity = "article-metadata-v2\n" + article if article_only else article
+    cache_identity = "article-metadata-v3\n" + article if article_only else article
     key = hashlib.sha256(cache_identity.encode()).hexdigest()
     cache_file = IMAGE_FILES / (key + ".img")
     cache_files = [cache_file]
@@ -742,7 +738,8 @@ def get_story_image(article: str, hint: str = "", alternates=()) -> tuple[bytes,
                             errors.append(failure_description(exc, url))
                 return None
 
-            result = None if article_only else download(image_candidates([hint, *alternates], article))
+            fallback_candidates = image_candidates([hint, *alternates], article)
+            result = None if article_only else download(fallback_candidates)
             if result is None:
                 try:
                     parser = read_article_images(article)
@@ -757,6 +754,11 @@ def get_story_image(article: str, hint: str = "", alternates=()) -> tuple[bytes,
                             ))
                 except Exception as exc:
                     errors.append(failure_description(exc, article))
+            # Game Informer sometimes exposes only its feed/listing thumbnail.
+            # Keep it as a last resort so filtering a shared preview never
+            # turns an existing image into an empty card.
+            if article_only and result is None:
+                result = download(fallback_candidates)
             if result is None:
                 detail = "; ".join(list(dict.fromkeys(errors))[:4]) or "The publisher did not provide an article image"
                 raise ImageFetchError(detail, tried)
@@ -845,7 +847,7 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/api/health":
-            self.json_response({"ok": True, "sources": len(SOURCES), "version": "1.3.6", "browser_https": browser_requests is not None})
+            self.json_response({"ok": True, "sources": len(SOURCES), "version": "1.3.7", "browser_https": browser_requests is not None})
         elif path == "/api/image-status":
             query = parse_qs(urlsplit(self.path).query)
             article = query.get("article", [""])[0]
@@ -877,7 +879,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8766)
     args = parser.parse_args()
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"Checkpoint 1.3.6: http://127.0.0.1:{args.port}", flush=True)
+    print(f"Checkpoint 1.3.7: http://127.0.0.1:{args.port}", flush=True)
     if browser_requests is None:
         print("Publisher browser HTTPS support is not installed. Run: python -m pip install -r requirements.txt", flush=True)
     try:
