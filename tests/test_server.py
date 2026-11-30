@@ -208,6 +208,54 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(request.call_count, 4)
 
     @patch("server.request_image_transport")
+    def test_game_informer_uses_main_figure_instead_of_shared_social_image(self, request):
+        base = "https://gameinformer.com"
+        article = base + "/news/remakes"
+        generic = base + "/assets/7a4e46.jpg"
+        poster = base + "/assets/story.jpg"
+        old_cache = hashlib.sha256(("article-metadata-v1\n" + article).encode()).hexdigest() + ".img"
+        html = f"""
+          <meta property="og:image" content="{generic}?width=1200">
+          <main><aside><figure><img src="/advertisement.jpg"></figure></aside>
+          <figure><img src="{generic}?width=640"></figure>
+          <figure><picture><source data-srcset="{poster} 480w"></picture></figure></main>
+        """
+        request.side_effect = [(html.encode(), "text/html"), (b"\xff\xd8\xffposter", "image/jpeg")]
+        with tempfile.TemporaryDirectory() as directory, patch.object(server, "IMAGE_FILES", Path(directory)):
+            (Path(directory) / old_cache).write_bytes(b"\xff\xd8\xffcached logo")
+            self.assertEqual(server.get_story_image(article)[0], b"\xff\xd8\xffposter")
+        self.assertEqual([call.args[0] for call in request.call_args_list], [article, poster])
+
+    @patch("server.GAME_INFORMER_DEFAULTS", new=(0.0, None))
+    @patch("server.request_image_transport")
+    def test_game_informer_rejects_site_default_with_opaque_filename(self, request):
+        listing = server.SOURCES["GI"]["url"]
+        article = listing + "/example"
+        generic = "/assets/7a4e46.jpg"
+        def respond(url, **kwargs):
+            if url == article:
+                return f'<meta property="og:image" content="{generic}?width=640">'.encode(), "text/html"
+            self.assertEqual(url, listing)
+            return f'<meta property="og:image" content="{generic}?width=1200">'.encode(), "text/html"
+        request.side_effect = respond
+        with tempfile.TemporaryDirectory() as directory, patch.object(server, "IMAGE_FILES", Path(directory)):
+            with self.assertRaisesRegex(server.ImageFetchError, "did not provide an article image"):
+                server.get_story_image(article)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+        self.assertEqual([call.args[0] for call in request.call_args_list], [article, listing])
+
+    @patch("server.request_standard_image_transport", side_effect=server.ImageFetchError("HTTP 403"))
+    @patch("server.request_browser_image", return_value=(b"image", "image/jpeg"))
+    @patch("server.browser_requests", new=object())
+    def test_gematsu_and_vgc_try_browser_https_when_standard_transport_is_denied(self, browser, standard):
+        for code in ("GE", "VGC"):
+            url = server.SOURCES[code]["url"].rstrip("/") + "/image.jpg"
+            with self.subTest(source=code):
+                self.assertEqual(server.request_image_transport(url, accept=server.IMAGE_ACCEPT), (b"image", "image/jpeg"))
+                self.assertEqual(standard.call_args.args[0], url)
+                self.assertEqual(browser.call_args.args[0], url)
+
+    @patch("server.request_image_transport")
     def test_denied_news_image_recovers_from_article_structured_metadata(self, request):
         with tempfile.TemporaryDirectory() as directory, patch.object(server, "IMAGE_FILES", Path(directory)):
             for code in ("GE", "PS", "VGC"):
@@ -265,6 +313,7 @@ class ParserTests(unittest.TestCase):
         data, kind = server.request_image_transport("https://www.gematsu.com/image.png", accept=server.IMAGE_ACCEPT)
         self.assertEqual((data, kind), (png, "image/png"))
 
+    @patch("server.browser_requests", new=None)
     @patch("server.shutil.which", return_value=None)
     @patch("server.request_bytes", side_effect=server.HTTPError("https://www.gematsu.com/image.jpg", 403, "Forbidden", {}, None))
     def test_publisher_denial_retains_exact_status_when_no_os_transport(self, request, which):

@@ -12,6 +12,7 @@ import ssl
 import subprocess
 import tempfile
 import threading
+import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from html import unescape
@@ -35,6 +36,8 @@ IMAGE_DOWNLOADS = threading.BoundedSemaphore(6)
 IMAGE_ACCEPT = "image/jpeg,image/png,image/webp,image/*;q=0.8"
 IMAGE_ERRORS: dict[str, dict] = {}
 BROWSER_SESSIONS = threading.local()
+GAME_INFORMER_DEFAULTS_LOCK = threading.Lock()
+GAME_INFORMER_DEFAULTS = (0.0, None)
 MAX_PAGES = 50
 SOURCES = {
     "GS": {"name": "GameSpot", "url": "https://www.gamespot.com/category/news/", "page": "query",
@@ -193,7 +196,9 @@ def request_browser_image(url: str, *, accept: str, referer: str = "",
 
 def request_image_transport(url: str, *, accept: str, referer: str = "",
                             limit: int = 10 * 1024 * 1024, timeout: int = 12):
-    is_push_square = (urlsplit(url).hostname or "").removeprefix("www.") in ("pushsquare.com", "images.pushsquare.com")
+    host = (urlsplit(url).hostname or "").removeprefix("www.")
+    is_push_square = host in ("pushsquare.com", "images.pushsquare.com")
+    browser_fallback = host in ("gematsu.com", "videogameschronicle.com")
     options = {"accept": accept, "referer": referer, "limit": limit, "timeout": timeout}
     browser_error = None
     if is_push_square and browser_requests is not None:
@@ -205,7 +210,12 @@ def request_image_transport(url: str, *, accept: str, referer: str = "",
         return request_standard_image_transport(url, **options)
     except Exception as exc:
         detail = failure_description(exc, url)
-        if is_push_square:
+        if browser_fallback and browser_requests is not None:
+            try:
+                return request_browser_image(url, **options)
+            except Exception as browser_exc:
+                browser_error = failure_description(browser_exc, url)
+        if is_push_square or browser_fallback:
             detail += "; " + (browser_error or "Browser HTTPS support missing: run python -m pip install -r requirements.txt")
         raise ImageFetchError(detail) from exc
 
@@ -268,12 +278,21 @@ class ArticleImages(HTMLParser):
         self.preferred = []
         self.body = []
         self.article_depth = 0
+        self.main_depth = 0
+        self.figure_depth = 0
+        self.excluded_sections = 0
         self.json_parts = None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if tag == "article":
             self.article_depth += 1
+        elif tag == "main":
+            self.main_depth += 1
+        elif tag == "figure":
+            self.figure_depth += 1
+        elif tag in ("aside", "footer", "nav"):
+            self.excluded_sections += 1
         elif tag == "script" and attrs.get("type") == "application/ld+json":
             self.json_parts = []
         elif tag == "meta" and (attrs.get("property") or attrs.get("name")) in (
@@ -281,8 +300,11 @@ class ArticleImages(HTMLParser):
             self.preferred.append(attrs.get("content") or "")
         elif tag == "link" and "image_src" in (attrs.get("rel") or "").lower().split():
             self.preferred.append(attrs.get("href") or "")
-        elif tag in ("img", "source") and self.article_depth:
-            self.body.extend(images_from_attrs(attrs, self.base))
+        elif (tag in ("img", "source") and not self.excluded_sections
+              and (self.article_depth or (self.main_depth and self.figure_depth))):
+            alt = re.sub(r"[^a-z]", "", (attrs.get("alt") or "").lower())
+            if alt not in ("gameinformer", "gameinformerlogo"):
+                self.body.extend(images_from_attrs(attrs, self.base))
 
     def handle_data(self, data):
         if self.json_parts is not None:
@@ -291,6 +313,12 @@ class ArticleImages(HTMLParser):
     def handle_endtag(self, tag):
         if tag == "article":
             self.article_depth = max(0, self.article_depth - 1)
+        elif tag == "main":
+            self.main_depth = max(0, self.main_depth - 1)
+        elif tag == "figure":
+            self.figure_depth = max(0, self.figure_depth - 1)
+        elif tag in ("aside", "footer", "nav"):
+            self.excluded_sections = max(0, self.excluded_sections - 1)
         elif tag == "script" and self.json_parts is not None:
             raw, self.json_parts = "".join(self.json_parts), None
             try:
@@ -621,6 +649,44 @@ def image_candidates(values, article: str) -> list[str]:
     ))[:8]
 
 
+def read_article_images(article: str) -> ArticleImages:
+    data, _ = request_image_transport(article, accept="text/html,application/xhtml+xml",
+                                      timeout=15, limit=4 * 1024 * 1024)
+    parser = ArticleImages(article)
+    parser.feed(data.decode("utf-8", errors="replace"))
+    parser.close()
+    return parser
+
+
+def image_path(value: str, base: str) -> str:
+    return urlsplit(safe_url(value, base)).path
+
+
+def game_informer_defaults() -> set[str] | None:
+    """Compare social images with the publisher's site-wide preview."""
+    global GAME_INFORMER_DEFAULTS
+    with GAME_INFORMER_DEFAULTS_LOCK:
+        expires, defaults = GAME_INFORMER_DEFAULTS
+        if time.monotonic() < expires:
+            return defaults
+        listing = SOURCES["GI"]["url"]
+        try:
+            page = read_article_images(listing)
+            defaults = {path for image in page.preferred if (path := image_path(image, listing))}
+            defaults = defaults or None
+        except (ImageFetchError, HTTPError, URLError, OSError, ValueError):
+            defaults = None
+        GAME_INFORMER_DEFAULTS = (time.monotonic() + (3600 if defaults else 120), defaults)
+        return defaults
+
+
+def game_informer_article_urls(parser: ArticleImages):
+    # Prefer images scoped to the article body over site-level social metadata.
+    social_paths = {image_path(image, parser.base) for image in parser.preferred}
+    return [image for image in (*parser.body, *parser.structured)
+            if image_path(image, parser.base) not in social_paths]
+
+
 def store_image_file(cache_file: Path, data: bytes):
     try:
         IMAGE_FILES.mkdir(exist_ok=True)
@@ -635,7 +701,7 @@ def store_image_file(cache_file: Path, data: bytes):
 def get_story_image(article: str, hint: str = "", alternates=()) -> tuple[bytes, str]:
     source_for_article(article)
     article_only = requires_article_image(article)
-    cache_identity = "article-metadata-v1\n" + article if article_only else article
+    cache_identity = "article-metadata-v2\n" + article if article_only else article
     key = hashlib.sha256(cache_identity.encode()).hexdigest()
     cache_file = IMAGE_FILES / (key + ".img")
     cache_files = [cache_file]
@@ -679,13 +745,16 @@ def get_story_image(article: str, hint: str = "", alternates=()) -> tuple[bytes,
             result = None if article_only else download(image_candidates([hint, *alternates], article))
             if result is None:
                 try:
-                    data, kind = request_image_transport(article, accept="text/html,application/xhtml+xml",
-                                                         timeout=15, limit=4 * 1024 * 1024)
-                    parser = ArticleImages(article)
-                    parser.feed(data.decode("utf-8", errors="replace"))
-                    result = download(image_candidates(
-                        (url for url in parser.urls if url not in tried), article
-                    ))
+                    parser = read_article_images(article)
+                    candidates = game_informer_article_urls(parser) if article_only else parser.urls
+                    result = download(image_candidates((url for url in candidates if url not in tried), article))
+                    if article_only and result is None and parser.preferred:
+                        defaults = game_informer_defaults()
+                        if defaults is not None:
+                            result = download(image_candidates(
+                                (url for url in parser.preferred if image_path(url, article) not in defaults),
+                                article,
+                            ))
                 except Exception as exc:
                     errors.append(failure_description(exc, article))
             if result is None:
@@ -776,7 +845,7 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/api/health":
-            self.json_response({"ok": True, "sources": len(SOURCES), "version": "1.3.5", "browser_https": browser_requests is not None})
+            self.json_response({"ok": True, "sources": len(SOURCES), "version": "1.3.6", "browser_https": browser_requests is not None})
         elif path == "/api/image-status":
             query = parse_qs(urlsplit(self.path).query)
             article = query.get("article", [""])[0]
@@ -808,9 +877,9 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8766)
     args = parser.parse_args()
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"Checkpoint 1.3.5: http://127.0.0.1:{args.port}", flush=True)
+    print(f"Checkpoint 1.3.6: http://127.0.0.1:{args.port}", flush=True)
     if browser_requests is None:
-        print("Push Square browser HTTPS support is not installed. Run: python -m pip install -r requirements.txt", flush=True)
+        print("Publisher browser HTTPS support is not installed. Run: python -m pip install -r requirements.txt", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
