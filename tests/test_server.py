@@ -184,30 +184,26 @@ class ParserTests(unittest.TestCase):
     @patch("server.request_image_transport")
     def test_game_informer_recovers_distinct_images_despite_poisoned_cache(self, request):
         base = "https://gameinformer.com"
-        generic = base + "/shared.jpg"
         old_bytes = b"\xff\xd8\xffold image"
         articles = [base + "/news/one", base + "/news/two"]
+        feed_images = [article + "-feed.jpg" for article in articles]
 
         def respond(url, **kwargs):
-            if url in articles:
-                image = url + ".jpg"
-                data = {"@type": "NewsArticle", "url": url, "image": {"contentUrl": image}}
-                html = f'<meta property="og:image" content="{generic}"><script type="application/ld+json">{json.dumps(data)}</script>'
-                return html.encode(), "text/html"
-            self.assertIn(url, [article + ".jpg" for article in articles])
+            self.assertIn(url, feed_images)
             return b"\xff\xd8\xff" + url.encode(), "image/jpeg"
 
         request.side_effect = respond
         with tempfile.TemporaryDirectory() as directory, patch.object(server, "IMAGE_FILES", Path(directory)):
             for article in articles:
-                for old_key in (article, article + "\n" + generic):
+                feed_image = article + "-feed.jpg"
+                for old_key in (article, article + "\n" + feed_image, "article-metadata-v4\n" + article):
                     digest = hashlib.sha256(old_key.encode()).hexdigest()
                     (Path(directory) / (digest + ".img")).write_bytes(old_bytes)
-                self.assertEqual(server.get_story_image(article, generic, [generic])[0],
-                                 b"\xff\xd8\xff" + (article + ".jpg").encode())
+                self.assertEqual(server.get_story_image(article, feed_image)[0],
+                                 b"\xff\xd8\xff" + feed_image.encode())
                 self.assertEqual(server.get_story_image(article)[0],
-                                 b"\xff\xd8\xff" + (article + ".jpg").encode())
-        self.assertEqual(request.call_count, 4)
+                                 b"\xff\xd8\xff" + feed_image.encode())
+        self.assertEqual(request.call_count, 2)
 
     @patch("server.request_image_transport")
     def test_game_informer_uses_main_figure_instead_of_shared_social_image(self, request):
@@ -236,16 +232,12 @@ class ParserTests(unittest.TestCase):
         article = listing + "/example"
         generic = "/assets/7a4e46.jpg"
         def respond(url, **kwargs):
-            if url == article:
-                return f'<meta property="og:image" content="{generic}?width=640">'.encode(), "text/html"
-            if url == listing:
-                return f'<meta property="og:image" content="{generic}?width=1200">'.encode(), "text/html"
             self.assertEqual(url, base + generic)
             return b"\xff\xd8\xfffeed image", "image/jpeg"
         request.side_effect = respond
         with tempfile.TemporaryDirectory() as directory, patch.object(server, "IMAGE_FILES", Path(directory)):
             self.assertEqual(server.get_story_image(article, base + generic)[0], b"\xff\xd8\xfffeed image")
-        self.assertEqual([call.args[0] for call in request.call_args_list], [article, listing, base + generic])
+        self.assertEqual([call.args[0] for call in request.call_args_list], [base + generic])
 
     def test_game_informer_proxy_keeps_feed_fallback(self):
         article = "https://gameinformer.com/news/example"

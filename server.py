@@ -718,7 +718,7 @@ def store_image_file(cache_file: Path, data: bytes):
 def get_story_image(article: str, hint: str = "", alternates=()) -> tuple[bytes, str]:
     source_for_article(article)
     article_only = requires_article_image(article)
-    cache_identity = "article-metadata-v4\n" + article if article_only else article
+    cache_identity = "feed-first-v1\n" + article if article_only else article
     key = hashlib.sha256(cache_identity.encode()).hexdigest()
     cache_file = IMAGE_FILES / (key + ".img")
     cache_files = [cache_file]
@@ -760,7 +760,10 @@ def get_story_image(article: str, hint: str = "", alternates=()) -> tuple[bytes,
                 return None
 
             fallback_candidates = image_candidates([hint, *alternates], article)
-            result = None if article_only else download(fallback_candidates)
+            # Game Informer's RSS image is scoped to the individual entry. Its
+            # article template can contain a shared promotional image that is
+            # unrelated to the story, so prefer the feed/listing candidate.
+            result = download(fallback_candidates)
             if result is None:
                 try:
                     parser = read_article_images(article)
@@ -868,7 +871,7 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/api/health":
-            self.json_response({"ok": True, "sources": len(SOURCES), "version": "1.3.9", "browser_https": browser_requests is not None,
+            self.json_response({"ok": True, "sources": len(SOURCES), "version": "1.3.10", "browser_https": browser_requests is not None,
                                 "proxy": bool(NETWORK_PROXY)})
         elif path == "/api/image-status":
             query = parse_qs(urlsplit(self.path).query)
@@ -905,7 +908,7 @@ if __name__ == "__main__":
     if args.proxy:
         NETWORK_PROXY = args.proxy.strip()
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"Checkpoint 1.3.9: http://127.0.0.1:{args.port}", flush=True)
+    print(f"Checkpoint 1.3.10: http://127.0.0.1:{args.port}", flush=True)
     if NETWORK_PROXY:
         print("Publisher requests use the configured local HTTP proxy.", flush=True)
     if browser_requests is None:
