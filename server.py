@@ -6,6 +6,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import json
+import os
 import re
 import shutil
 import ssl
@@ -20,7 +21,7 @@ from html.parser import HTMLParser
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 from urllib.error import HTTPError, URLError
 
 try:
@@ -36,6 +37,7 @@ IMAGE_DOWNLOADS = threading.BoundedSemaphore(6)
 IMAGE_ACCEPT = "image/jpeg,image/png,image/webp,image/*;q=0.8"
 IMAGE_ERRORS: dict[str, dict] = {}
 BROWSER_SESSIONS = threading.local()
+NETWORK_PROXY = os.environ.get("BGNEWS_PROXY", "").strip()
 GAME_INFORMER_DEFAULTS_LOCK = threading.Lock()
 GAME_INFORMER_DEFAULTS = (0.0, None)
 MAX_PAGES = 50
@@ -88,7 +90,10 @@ def request_bytes(url: str, *, accept: str, referer: str = "", limit: int = 8 * 
     }
     if referer:
         headers["Referer"] = referer
-    with urlopen(Request(url, headers=headers), timeout=timeout) as response:
+    request = Request(url, headers=headers)
+    open_request = (build_opener(ProxyHandler({"http": NETWORK_PROXY, "https": NETWORK_PROXY})).open
+                    if NETWORK_PROXY else urlopen)
+    with open_request(request, timeout=timeout) as response:
         data = response.read(limit + 1)
         content_type = response.headers.get_content_type()
     if len(data) > limit:
@@ -141,6 +146,8 @@ def request_standard_image_transport(url: str, *, accept: str, referer: str = ""
                        "--header", "Accept: " + accept]
             if referer:
                 command.extend(["--referer", referer])
+            if NETWORK_PROXY:
+                command.extend(["--proxy", NETWORK_PROXY])
             command.append(url)
             try:
                 response = subprocess.run(command, capture_output=True, timeout=timeout + 3, check=False)
@@ -178,7 +185,9 @@ def request_browser_image(url: str, *, accept: str, referer: str = "",
     headers = {"Accept": accept, "Accept-Language": "en-US,en;q=0.9"}
     if referer:
         headers["Referer"] = referer
-    response = session.get(url, headers=headers, timeout=timeout, stream=True, allow_redirects=True)
+    proxies = {"http": NETWORK_PROXY, "https": NETWORK_PROXY} if NETWORK_PROXY else None
+    response = session.get(url, headers=headers, timeout=timeout, stream=True, allow_redirects=True,
+                           proxies=proxies)
     try:
         if not 200 <= response.status_code < 300:
             raise ImageFetchError(f"Browser HTTPS: HTTP {response.status_code} from {urlsplit(url).hostname}")
@@ -302,9 +311,7 @@ class ArticleImages(HTMLParser):
             self.preferred.append(attrs.get("href") or "")
         elif (tag in ("img", "source") and not self.excluded_sections
               and (self.article_depth or (self.main_depth and self.figure_depth))):
-            alt = re.sub(r"[^a-z]", "", (attrs.get("alt") or "").lower())
-            if alt not in ("gameinformer", "gameinformerlogo"):
-                self.body.extend(images_from_attrs(attrs, self.base))
+            self.body.extend(images_from_attrs(attrs, self.base))
 
     def handle_data(self, data):
         if self.json_parts is not None:
@@ -644,6 +651,8 @@ def publisher_image_urls(value: str, article: str) -> list[str]:
     # separate route and keeps cards usable on those connections.
     for direct in tuple(urls):
         direct_parts = urlsplit(direct)
+        duck_query = urlencode({"u": direct, "f": "1", "nofb": "1"})
+        urls.append(urlunsplit(("https", "external-content.duckduckgo.com", "/iu/", duck_query, "")))
         query = list(parse_qsl(direct_parts.query, keep_blank_values=True))
         query.append(("ssl", "1"))
         urls.append(urlunsplit(("https", "i0.wp.com", "/" + direct_parts.netloc + direct_parts.path,
@@ -709,7 +718,7 @@ def store_image_file(cache_file: Path, data: bytes):
 def get_story_image(article: str, hint: str = "", alternates=()) -> tuple[bytes, str]:
     source_for_article(article)
     article_only = requires_article_image(article)
-    cache_identity = "article-metadata-v3\n" + article if article_only else article
+    cache_identity = "article-metadata-v4\n" + article if article_only else article
     key = hashlib.sha256(cache_identity.encode()).hexdigest()
     cache_file = IMAGE_FILES / (key + ".img")
     cache_files = [cache_file]
@@ -859,7 +868,8 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/api/health":
-            self.json_response({"ok": True, "sources": len(SOURCES), "version": "1.3.8", "browser_https": browser_requests is not None})
+            self.json_response({"ok": True, "sources": len(SOURCES), "version": "1.3.9", "browser_https": browser_requests is not None,
+                                "proxy": bool(NETWORK_PROXY)})
         elif path == "/api/image-status":
             query = parse_qs(urlsplit(self.path).query)
             article = query.get("article", [""])[0]
@@ -889,9 +899,15 @@ class Handler(SimpleHTTPRequestHandler):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8766)
+    parser.add_argument("--proxy", default="",
+                        help="Optional local HTTP proxy, for example http://127.0.0.1:10809")
     args = parser.parse_args()
+    if args.proxy:
+        NETWORK_PROXY = args.proxy.strip()
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"Checkpoint 1.3.8: http://127.0.0.1:{args.port}", flush=True)
+    print(f"Checkpoint 1.3.9: http://127.0.0.1:{args.port}", flush=True)
+    if NETWORK_PROXY:
+        print("Publisher requests use the configured local HTTP proxy.", flush=True)
     if browser_requests is None:
         print("Publisher browser HTTPS support is not installed. Run: python -m pip install -r requirements.txt", flush=True)
     try:

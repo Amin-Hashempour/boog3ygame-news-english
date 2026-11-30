@@ -292,7 +292,8 @@ class ParserTests(unittest.TestCase):
     def test_public_cdn_recovers_publisher_403(self, request):
         article = "https://www.gematsu.com/2026/11/story"
         original = "https://www.gematsu.com/wp-content/uploads/story.jpg"
-        proxy = "https://i0.wp.com/www.gematsu.com/wp-content/uploads/story.jpg?ssl=1"
+        proxy = ("https://external-content.duckduckgo.com/iu/"
+                 "?u=https%3A%2F%2Fwww.gematsu.com%2Fwp-content%2Fuploads%2Fstory.jpg&f=1&nofb=1")
         def respond(url, **kwargs):
             if url == proxy:
                 return b"\xff\xd8\xffproxy image", "image/jpeg"
@@ -301,6 +302,19 @@ class ParserTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(server, "IMAGE_FILES", Path(directory)):
             self.assertEqual(server.get_story_image(article, original)[0], b"\xff\xd8\xffproxy image")
         self.assertEqual([call.args[0] for call in request.call_args_list], [original, original, proxy])
+
+    @patch("server.build_opener")
+    @patch("server.NETWORK_PROXY", new="http://127.0.0.1:10809")
+    def test_python_transport_uses_configured_local_proxy(self, build_opener):
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b"data"
+        response.__enter__.return_value.headers.get_content_type.return_value = "image/jpeg"
+        build_opener.return_value.open.return_value = response
+        self.assertEqual(server.request_bytes("https://example.org/image.jpg", accept="image/*"),
+                         (b"data", "image/jpeg"))
+        build_opener.assert_called_once()
+        proxy_handler = build_opener.call_args.args[0]
+        self.assertEqual(proxy_handler.proxies["https"], "http://127.0.0.1:10809")
 
     def test_game_informer_static_image_host_is_allowed(self):
         article = "https://gameinformer.com/2026/11/story"
