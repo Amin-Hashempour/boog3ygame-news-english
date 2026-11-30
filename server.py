@@ -612,6 +612,8 @@ def allowed_image_url(value: str, article: str) -> str:
     allowed_hosts = {source_host}
     if source_host == "pushsquare.com":
         allowed_hosts.add("images.pushsquare.com")
+    if source_host == "gameinformer.com":
+        allowed_hosts.add("static.gameinformer.com")
     if source_host == "gamespot.com":
         allowed_hosts.update(("static.gamespot.com", "www.gamespot.com", "www.giantbomb.com"))
     if (parts.scheme not in ("http", "https") or parts.username or parts.password or
@@ -628,15 +630,25 @@ def publisher_image_urls(value: str, article: str) -> list[str]:
     if not url:
         return []
     parts = urlsplit(url)
+    urls = [url]
     if parts.hostname == "images.pushsquare.com" and re.match(r"^/[a-f0-9]+/", parts.path, re.I):
         # Verified against the CDN: same image bytes, served by the publisher's
         # main domain without redirecting back to the denied CDN hostname.
         first_party = urlunsplit(("https", "www.pushsquare.com", "/images" + parts.path, parts.query, ""))
-        return [url, first_party]
-    if parts.hostname in ("www.pushsquare.com", "pushsquare.com") and re.match(r"^/images/[a-f0-9]+/", parts.path, re.I):
+        urls.append(first_party)
+    elif parts.hostname in ("www.pushsquare.com", "pushsquare.com") and re.match(r"^/images/[a-f0-9]+/", parts.path, re.I):
         cdn = urlunsplit(("https", "images.pushsquare.com", parts.path[len("/images"):], parts.query, ""))
-        return [url, cdn]
-    return [url]
+        urls.append(cdn)
+    # Some networks receive a publisher-side 403 for every direct transport.
+    # Jetpack's public image CDN provides the same public bytes through a
+    # separate route and keeps cards usable on those connections.
+    for direct in tuple(urls):
+        direct_parts = urlsplit(direct)
+        query = list(parse_qsl(direct_parts.query, keep_blank_values=True))
+        query.append(("ssl", "1"))
+        urls.append(urlunsplit(("https", "i0.wp.com", "/" + direct_parts.netloc + direct_parts.path,
+                               urlencode(query), "")))
+    return list(dict.fromkeys(urls))
 
 
 def image_candidates(values, article: str) -> list[str]:
@@ -847,7 +859,7 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/api/health":
-            self.json_response({"ok": True, "sources": len(SOURCES), "version": "1.3.7", "browser_https": browser_requests is not None})
+            self.json_response({"ok": True, "sources": len(SOURCES), "version": "1.3.8", "browser_https": browser_requests is not None})
         elif path == "/api/image-status":
             query = parse_qs(urlsplit(self.path).query)
             article = query.get("article", [""])[0]
@@ -879,7 +891,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8766)
     args = parser.parse_args()
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"Checkpoint 1.3.7: http://127.0.0.1:{args.port}", flush=True)
+    print(f"Checkpoint 1.3.8: http://127.0.0.1:{args.port}", flush=True)
     if browser_requests is None:
         print("Publisher browser HTTPS support is not installed. Run: python -m pip install -r requirements.txt", flush=True)
     try:

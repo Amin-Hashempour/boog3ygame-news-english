@@ -174,7 +174,9 @@ class ParserTests(unittest.TestCase):
                             with urlopen(f"http://127.0.0.1:{httpd.server_port}" + item["image"], timeout=3) as response:
                                 self.assertEqual(response.headers.get_content_type(), "image/png")
                                 self.assertEqual(response.read(), png)
-                            self.assertEqual(requests[-3:], [preview, preview, full])
+                            self.assertIn(preview, requests)
+                            self.assertIn(full, requests)
+                            self.assertLess(requests.index(preview), requests.index(full))
                 finally:
                     httpd.shutdown()
                     worker.join()
@@ -276,14 +278,34 @@ class ParserTests(unittest.TestCase):
                     original = base + "/original.jpg"
                     data = {"@graph": [{"@type": "NewsArticle", "url": article, "image": [original]}]}
                     html = f'<script type="application/ld+json">{json.dumps(data)}</script>'
-                    request.side_effect = [
-                        server.HTTPError(preview, 403, "Forbidden", {}, None),
-                        server.HTTPError(preview, 403, "Forbidden", {}, None),
-                        (html.encode(), "text/html"),
-                        (b"\xff\xd8\xfforiginal", "image/jpeg"),
-                    ]
+                    def respond(url, **kwargs):
+                        if url == article:
+                            return html.encode(), "text/html"
+                        if url == original:
+                            return b"\xff\xd8\xfforiginal", "image/jpeg"
+                        raise server.HTTPError(url, 403, "Forbidden", {}, None)
+                    request.side_effect = respond
                     self.assertEqual(server.get_story_image(article, preview)[0], b"\xff\xd8\xfforiginal")
                     self.assertEqual(request.call_args.args[0], original)
+
+    @patch("server.request_image_transport")
+    def test_public_cdn_recovers_publisher_403(self, request):
+        article = "https://www.gematsu.com/2026/11/story"
+        original = "https://www.gematsu.com/wp-content/uploads/story.jpg"
+        proxy = "https://i0.wp.com/www.gematsu.com/wp-content/uploads/story.jpg?ssl=1"
+        def respond(url, **kwargs):
+            if url == proxy:
+                return b"\xff\xd8\xffproxy image", "image/jpeg"
+            raise server.HTTPError(url, 403, "Forbidden", {}, None)
+        request.side_effect = respond
+        with tempfile.TemporaryDirectory() as directory, patch.object(server, "IMAGE_FILES", Path(directory)):
+            self.assertEqual(server.get_story_image(article, original)[0], b"\xff\xd8\xffproxy image")
+        self.assertEqual([call.args[0] for call in request.call_args_list], [original, original, proxy])
+
+    def test_game_informer_static_image_host_is_allowed(self):
+        article = "https://gameinformer.com/2026/11/story"
+        image = "https://static.gameinformer.com/sites/default/files/story.jpg.webp"
+        self.assertEqual(server.allowed_image_url(image, article), image)
 
     @patch("server.request_bytes")
     def test_wrong_legacy_image_is_recovered_and_cached_across_restarts(self, request):

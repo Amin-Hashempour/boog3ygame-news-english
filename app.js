@@ -38,7 +38,7 @@ function storyImageURL(item) {
   if (!article) return '';
   const original = originalImageURL(item);
   const query = new URLSearchParams({ article, image: original });
-  if (item.source === "GI") query.set("v", "4");
+  if (item.source === "GI") query.set("v", "5");
   for (const alternate of directImageURLs(item).filter(url => url !== original).slice(0, 8)) {
     query.append('alt', alternate);
   }
@@ -169,6 +169,6 @@ $('refresh').addEventListener('click', refresh);
 render();
 if (location.protocol === 'file:') message('Run python3 server.py, then open http://127.0.0.1:8766 in your browser.', true);
 else fetch('/api/health', { cache: 'no-store' }).then(response => response.json()).then(health => {
-  if (health.version !== '1.3.7') message('An older server is still running. Stop it with Ctrl+C, then run server.py from this version of the project.', true);
+  if (health.version !== '1.3.8') message('An older server is still running. Stop it with Ctrl+C, then run server.py from this version of the project.', true);
   else if (!health.browser_https) message('Enable browser HTTPS for publisher images: stop the server, run python -m pip install -r requirements.txt, then start it again.', true);
 }).catch(() => message('The local server is unavailable. Run python3 server.py from this project folder.', true));
