@@ -1,4 +1,6 @@
 import base64
+import hashlib
+import json
 import threading
 from urllib.request import urlopen
 import ssl
@@ -20,6 +22,8 @@ RSS = b'''<rss xmlns:media="http://search.yahoo.com/mrss/"><channel><item>
 <title>Exact Publisher Title &amp; Punctuation</title><link>https://example.org/news/exact</link>
 <pubDate>Fri, 23 Oct 2026 15:26:11 +0000</pubDate>
 <media:content url="https://cdn.example.org/image.webp" type="image/webp" />
+<media:thumbnail url="https://cdn.example.org/preview.jpg" />
+<description><![CDATA[<img data-src="/embedded.jpg">]]></description>
 </item></channel></rss>'''
 
 
@@ -44,6 +48,7 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(item["title"], "Exact Publisher Title & Punctuation")
         self.assertEqual(item["published"], "Fri, 23 Oct 2026 15:26:11 +0000")
         self.assertEqual(item["image"], "https://cdn.example.org/image.webp")
+        self.assertEqual(item["imageAlternates"], ["https://cdn.example.org/preview.jpg", "https://example.org/embedded.jpg"])
 
     def test_image_signature_fallback(self):
         self.assertEqual(server.image_content_type(b"RIFF1234WEBP", "application/octet-stream"), "image/webp")
@@ -173,6 +178,54 @@ class ParserTests(unittest.TestCase):
                 finally:
                     httpd.shutdown()
                     worker.join()
+
+    @patch("server.request_image_transport")
+    def test_game_informer_recovers_distinct_images_despite_poisoned_cache(self, request):
+        base = "https://gameinformer.com"
+        generic = base + "/shared.jpg"
+        old_bytes = b"\xff\xd8\xffold image"
+        articles = [base + "/news/one", base + "/news/two"]
+
+        def respond(url, **kwargs):
+            if url in articles:
+                image = url + ".jpg"
+                data = {"@type": "NewsArticle", "url": url, "image": {"contentUrl": image}}
+                html = f'<meta property="og:image" content="{generic}"><script type="application/ld+json">{json.dumps(data)}</script>'
+                return html.encode(), "text/html"
+            self.assertIn(url, [article + ".jpg" for article in articles])
+            return b"\xff\xd8\xff" + url.encode(), "image/jpeg"
+
+        request.side_effect = respond
+        with tempfile.TemporaryDirectory() as directory, patch.object(server, "IMAGE_FILES", Path(directory)):
+            for article in articles:
+                for old_key in (article, article + "\n" + generic):
+                    digest = hashlib.sha256(old_key.encode()).hexdigest()
+                    (Path(directory) / (digest + ".img")).write_bytes(old_bytes)
+                self.assertEqual(server.get_story_image(article, generic, [generic])[0],
+                                 b"\xff\xd8\xff" + (article + ".jpg").encode())
+                self.assertEqual(server.get_story_image(article)[0],
+                                 b"\xff\xd8\xff" + (article + ".jpg").encode())
+        self.assertEqual(request.call_count, 4)
+
+    @patch("server.request_image_transport")
+    def test_denied_news_image_recovers_from_article_structured_metadata(self, request):
+        with tempfile.TemporaryDirectory() as directory, patch.object(server, "IMAGE_FILES", Path(directory)):
+            for code in ("GE", "PS", "VGC"):
+                with self.subTest(source=code):
+                    base = server.SOURCES[code]["url"]
+                    article = base.rstrip("/") + "/example-story"
+                    preview = base + "/preview.jpg"
+                    original = base + "/original.jpg"
+                    data = {"@graph": [{"@type": "NewsArticle", "url": article, "image": [original]}]}
+                    html = f'<script type="application/ld+json">{json.dumps(data)}</script>'
+                    request.side_effect = [
+                        server.HTTPError(preview, 403, "Forbidden", {}, None),
+                        server.HTTPError(preview, 403, "Forbidden", {}, None),
+                        (html.encode(), "text/html"),
+                        (b"\xff\xd8\xfforiginal", "image/jpeg"),
+                    ]
+                    self.assertEqual(server.get_story_image(article, preview)[0], b"\xff\xd8\xfforiginal")
+                    self.assertEqual(request.call_args.args[0], original)
 
     @patch("server.request_bytes")
     def test_wrong_legacy_image_is_recovered_and_cached_across_restarts(self, request):

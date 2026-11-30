@@ -15,9 +15,11 @@ function httpURL(value) {
   catch { return ''; }
 }
 function originalImageURL(item) {
+  if (item.source === "GI") return "";
   return httpURL(item.originalImage) || httpURL(item.image);
 }
 function directImageURLs(item) {
+  if (item.source === "GI") return [];
   const urls = new Set([originalImageURL(item), ...(Array.isArray(item.imageAlternates) ? item.imageAlternates.map(httpURL) : [])].filter(Boolean));
   // Keep BOTH publisher routes, including for saved history from v1.3.2.
   // Rewriting every URL to the main domain removed a working CDN fallback.
@@ -38,6 +40,7 @@ function storyImageURL(item) {
   if (!article) return '';
   const original = originalImageURL(item);
   const query = new URLSearchParams({ article, image: original });
+  if (item.source === "GI") query.set("v", "2");
   for (const alternate of directImageURLs(item).filter(url => url !== original).slice(0, 8)) {
     query.append('alt', alternate);
   }
@@ -168,6 +171,6 @@ $('refresh').addEventListener('click', refresh);
 render();
 if (location.protocol === 'file:') message('Run python3 server.py, then open http://127.0.0.1:8766 in your browser.', true);
 else fetch('/api/health', { cache: 'no-store' }).then(response => response.json()).then(health => {
-  if (health.version !== '1.3.4') message('An older server is still running. Stop it with Ctrl+C, then run server.py from this version of the project.', true);
+  if (health.version !== '1.3.5') message('An older server is still running. Stop it with Ctrl+C, then run server.py from this version of the project.', true);
   else if (!health.browser_https) message('Enable Push Square image support: stop the server, run python -m pip install -r requirements.txt, then start it again.', true);
 }).catch(() => message('The local server is unavailable. Run python3 server.py from this project folder.', true));

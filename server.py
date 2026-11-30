@@ -145,6 +145,10 @@ def request_standard_image_transport(url: str, *, accept: str, referer: str = ""
                 status = int(metadata[0]) if metadata and metadata[0].isdigit() else 0
                 host = urlsplit(url).hostname
                 if response.returncode:
+                    proxy_denial = re.search(rb"CONNECT tunnel failed, response (\d{3})", response.stderr)
+                    if proxy_denial:
+                        status = proxy_denial.group(1).decode("ascii")
+                        raise ImageFetchError(f"{failure_description(python_error, url)}; OS proxy denied access to {host} (HTTP {status})")
                     detail = {60: "TLS certificate verification failed", 28: "Connection timed out",
                               6: "DNS lookup failed", 5: "Proxy lookup failed", 35: "TLS connection failed"}.get(response.returncode, f"curl error {response.returncode}")
                     raise ImageFetchError(f"{failure_description(python_error, url)}; OS transport: {detail} for {host}")
@@ -234,27 +238,75 @@ def images_from_attrs(attrs: dict, base: str) -> list[str]:
     return list(dict.fromkeys(url for value in urls if (url := safe_url(value, base))))
 
 
+def structured_articles(value):
+    if isinstance(value, list):
+        for entry in value:
+            yield from structured_articles(entry)
+    elif isinstance(value, dict):
+        kinds = value.get("@type", [])
+        kinds = [kinds] if isinstance(kinds, str) else kinds
+        if isinstance(kinds, list) and any(kind in ("NewsArticle", "Article", "BlogPosting") for kind in kinds):
+            yield value
+        yield from structured_articles(value.get("@graph"))
+
+
+def structured_image_urls(value, base):
+    values = value if isinstance(value, list) else [value]
+    for image in values:
+        if isinstance(image, dict):
+            image = image.get("contentUrl") or image.get("url")
+        if isinstance(image, str) and (url := safe_url(image, base)):
+            yield url
+
+
 class ArticleImages(HTMLParser):
-    """Prefer the article's Open Graph image over logos and unrelated images."""
+    """Extract article metadata and images scoped to the article body."""
     def __init__(self, base):
         super().__init__(convert_charrefs=True)
         self.base = base
+        self.structured = []
         self.preferred = []
-        self.other = []
+        self.body = []
+        self.article_depth = 0
+        self.json_parts = None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag == "meta" and (attrs.get("property") or attrs.get("name")) in (
-                "og:image", "og:image:secure_url", "twitter:image", "twitter:image:src"):
-            value = safe_url(attrs.get("content", ""), self.base)
-            if value:
-                self.preferred.append(value)
-        elif tag in ("img", "source"):
-            self.other.extend(images_from_attrs(attrs, self.base))
+        if tag == "article":
+            self.article_depth += 1
+        elif tag == "script" and attrs.get("type") == "application/ld+json":
+            self.json_parts = []
+        elif tag == "meta" and (attrs.get("property") or attrs.get("name")) in (
+                "og:image", "og:image:url", "og:image:secure_url", "twitter:image", "twitter:image:src"):
+            self.preferred.append(attrs.get("content") or "")
+        elif tag == "link" and "image_src" in (attrs.get("rel") or "").lower().split():
+            self.preferred.append(attrs.get("href") or "")
+        elif tag in ("img", "source") and self.article_depth:
+            self.body.extend(images_from_attrs(attrs, self.base))
+
+    def handle_data(self, data):
+        if self.json_parts is not None:
+            self.json_parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "article":
+            self.article_depth = max(0, self.article_depth - 1)
+        elif tag == "script" and self.json_parts is not None:
+            raw, self.json_parts = "".join(self.json_parts), None
+            try:
+                for entry in structured_articles(json.loads(raw)):
+                    page = entry.get("url") or entry.get("mainEntityOfPage")
+                    if isinstance(page, dict):
+                        page = page.get("@id") or page.get("url")
+                    if isinstance(page, str) and safe_url(page, self.base) != safe_url(self.base, self.base):
+                        continue
+                    self.structured.extend(structured_image_urls(entry.get("image"), self.base))
+            except ValueError:
+                pass
 
     @property
     def urls(self):
-        return list(dict.fromkeys(self.preferred + self.other))
+        return list(dict.fromkeys([*self.structured, *self.preferred, *self.body]))
 
 
 class NewsHTMLParser(HTMLParser):
@@ -331,31 +383,17 @@ class NewsHTMLParser(HTMLParser):
                 pass
 
     def _add_json(self, value):
-        if isinstance(value, list):
-            for entry in value:
-                self._add_json(entry)
-            return
-        if not isinstance(value, dict):
-            return
-        if "@graph" in value:
-            self._add_json(value["@graph"])
-        kind = value.get("@type", "")
-        kinds = kind if isinstance(kind, list) else [kind]
-        if any(item in ("NewsArticle", "Article", "BlogPosting") for item in kinds):
-            title = unescape(str(value.get("headline") or value.get("name") or "")).strip()
-            raw_url = value.get("url") or value.get("mainEntityOfPage") or ""
+        for entry in structured_articles(value):
+            title = unescape(str(entry.get("headline") or entry.get("name") or "")).strip()
+            raw_url = entry.get("url") or entry.get("mainEntityOfPage") or ""
             if isinstance(raw_url, dict):
                 raw_url = raw_url.get("@id", "")
-            image = value.get("image", "")
-            if isinstance(image, list):
-                image = image[0] if image else ""
-            if isinstance(image, dict):
-                image = image.get("url", "")
             url = safe_url(str(raw_url), self.base, article=True)
             if title and url:
+                images = list(structured_image_urls(entry.get("image"), self.base))
                 self.items.append({"url": url, "id": url, "title": title,
-                                   "image": safe_url(str(image), self.base),
-                                   "published": str(value.get("datePublished") or "")})
+                                   "image": images[0] if images else "", "imageAlternates": images[1:],
+                                   "published": str(entry.get("datePublished") or "")})
 
 
 def parse_news_page(data: bytes, base: str) -> tuple[list[dict], str]:
@@ -382,7 +420,9 @@ def parse_feed(data: bytes, base: str) -> list[dict]:
     result = []
     seen = set()
     for entry in entries:
-        title = link = published = image = ""
+        title = link = published = ""
+        media = []
+        embedded_urls = []
         for node in entry.iter():
             tag = local(node.tag)
             if tag == "title" and not title:
@@ -393,18 +433,22 @@ def parse_feed(data: bytes, base: str) -> list[dict]:
                 published = (node.text or "").strip()
             elif tag in ("thumbnail", "content", "enclosure"):
                 candidate = node.get("url") or node.get("href") or node.get("src") or ""
-                if candidate and (tag != "enclosure" or node.get("type", "").startswith("image/")):
-                    image = image or candidate
-            if tag in ("description", "encoded", "content") and node.text and not image:
-                # The small image parser below avoids treating article links as images.
-                match = re.search(r"<img[^>]+(?:src|data-src)=[\"']([^\"']+)", node.text, re.I)
-                if match:
-                    image = match.group(1)
+                kind = node.get("type", "")
+                if candidate and (kind.startswith("image/") or (not kind and tag != "enclosure")):
+                    media.append(candidate)
+            if tag in ("description", "encoded", "content") and node.text:
+                # Feed markup is already scoped to this entry.
+                embedded = ArticleImages(base)
+                embedded.article_depth = 1
+                embedded.feed(node.text)
+                embedded.close()
+                embedded_urls.extend(embedded.body)
         link = safe_url(link, base, article=True)
         if title and link and link not in seen:
             seen.add(link)
+            images = list(dict.fromkeys(url for value in [*media, *embedded_urls] if (url := safe_url(value, base))))
             result.append({"url": link, "id": link, "title": title,
-                           "image": safe_url(image, base) if image else "", "published": published})
+                           "image": images[0] if images else "", "imageAlternates": images[1:], "published": published})
     if not result:
         raise ValueError("No readable feed entries")
     return result
@@ -477,7 +521,7 @@ def crawl_source(code: str, known_ids: set[str]) -> tuple[str, dict]:
                 # Preserve RSS titles/dates while using the publisher's preview.
                 images = [
                     item.get("image", ""), enriched.get("image", ""),
-                    *item.get("imageAlternates", []),
+                    *enriched.get("imageAlternates", []), *item.get("imageAlternates", []),
                 ]
                 images = list(dict.fromkeys(url for value in images if (url := allowed_image_url(value, item["url"]))))
                 if images:
@@ -501,8 +545,12 @@ def crawl_source(code: str, known_ids: set[str]) -> tuple[str, dict]:
 def add_image_proxies(items: list[dict]) -> list[dict]:
     for item in items:
         original = item.get("originalImage") or item.get("image", "")
+        if requires_article_image(item["url"]):
+            original = ""
+            alternatives = []
+        else:
+            alternatives = image_candidates([original, *item.get("imageAlternates", [])], item["url"])
         item["originalImage"] = original
-        alternatives = image_candidates([original, *item.get("imageAlternates", [])], item["url"])
         item["imageAlternates"] = alternatives
         query = [("article", item["url"]), ("image", original)]
         query.extend(("alt", url) for url in alternatives if url != original)
@@ -521,6 +569,10 @@ def source_for_article(article: str) -> dict:
         if host == urlsplit(source["url"]).hostname.removeprefix("www."):
             return source
     raise ValueError("Unknown news source")
+
+
+def requires_article_image(article: str) -> bool:
+    return (urlsplit(article).hostname or "").removeprefix("www.") == "gameinformer.com"
 
 
 def allowed_image_url(value: str, article: str) -> str:
@@ -582,13 +634,18 @@ def store_image_file(cache_file: Path, data: bytes):
 
 def get_story_image(article: str, hint: str = "", alternates=()) -> tuple[bytes, str]:
     source_for_article(article)
-    key = hashlib.sha256(article.encode()).hexdigest()
+    article_only = requires_article_image(article)
+    cache_identity = "article-metadata-v1\n" + article if article_only else article
+    key = hashlib.sha256(cache_identity.encode()).hexdigest()
     cache_file = IMAGE_FILES / (key + ".img")
-    legacy_key = hashlib.sha256((article + "\n" + hint).encode()).hexdigest()
+    cache_files = [cache_file]
+    if not article_only:
+        legacy_key = hashlib.sha256((article + "\n" + hint).encode()).hexdigest()
+        cache_files.append(IMAGE_FILES / (legacy_key + ".img"))
     with IMAGE_FETCH_LOCKS[int(key[:2], 16) % len(IMAGE_FETCH_LOCKS)]:
         # A thumbnail/feed URL change must not download the same story again.
         # Reuse the preceding version's cache files without discarding history.
-        for existing_file in (cache_file, IMAGE_FILES / (legacy_key + ".img")):
+        for existing_file in cache_files:
             try:
                 cached = existing_file.read_bytes()
                 kind = image_content_type(cached, "")
@@ -619,7 +676,7 @@ def get_story_image(article: str, hint: str = "", alternates=()) -> tuple[bytes,
                             errors.append(failure_description(exc, url))
                 return None
 
-            result = download(image_candidates([hint, *alternates], article))
+            result = None if article_only else download(image_candidates([hint, *alternates], article))
             if result is None:
                 try:
                     data, kind = request_image_transport(article, accept="text/html,application/xhtml+xml",
@@ -719,7 +776,7 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/api/health":
-            self.json_response({"ok": True, "sources": len(SOURCES), "version": "1.3.4", "browser_https": browser_requests is not None})
+            self.json_response({"ok": True, "sources": len(SOURCES), "version": "1.3.5", "browser_https": browser_requests is not None})
         elif path == "/api/image-status":
             query = parse_qs(urlsplit(self.path).query)
             article = query.get("article", [""])[0]
@@ -751,7 +808,7 @@ if __name__ == "__main__":
     parser.add_argument("--port", type=int, default=8766)
     args = parser.parse_args()
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
-    print(f"Checkpoint 1.3.4: http://127.0.0.1:{args.port}", flush=True)
+    print(f"Checkpoint 1.3.5: http://127.0.0.1:{args.port}", flush=True)
     if browser_requests is None:
         print("Push Square browser HTTPS support is not installed. Run: python -m pip install -r requirements.txt", flush=True)
     try:
