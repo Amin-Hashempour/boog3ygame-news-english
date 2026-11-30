@@ -136,6 +136,7 @@ function mergeSource(current, code, incoming, complete = true) {
 }
 
 async function refresh() {
+  $('clear-news').disabled = true;
   const button = $('refresh'); button.disabled = true; button.setAttribute('aria-busy', 'true'); $('refresh-label').textContent = 'Checking…'; $('messages').replaceChildren(); imageFailureNotices.clear();
   const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(), 120000);
   try {
@@ -157,7 +158,7 @@ async function refresh() {
     }
   } catch (error) {
     message(error.name === 'AbortError' ? 'Checking the sources took more than two minutes. Please try again.' : 'Could not connect to the local server.', true);
-  } finally { clearTimeout(timeout); button.disabled = false; button.removeAttribute('aria-busy'); $('refresh-label').textContent = 'Get latest news'; }
+  } finally { clearTimeout(timeout); button.disabled = false; button.removeAttribute('aria-busy'); $('refresh-label').textContent = 'Get latest news'; $('clear-news').disabled = false; }
 }
 
 document.querySelectorAll('.filter').forEach(button => button.addEventListener('click', () => {
@@ -166,6 +167,18 @@ document.querySelectorAll('.filter').forEach(button => button.addEventListener('
   applyFilter();
 }));
 $('refresh').addEventListener('click', refresh);
+$('back-to-top').addEventListener('click', () => window.scrollTo({
+  top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
+}));
+$('clear-news').addEventListener('click', () => {
+  if (!window.confirm('Clear all saved news?')) return;
+  state = { items: [], sources: {}, lastUpdate: null };
+  imageFailureNotices.clear();
+  $('messages').replaceChildren();
+  $('update-time').textContent = 'Not updated yet';
+  persist();
+  render();
+});
 render();
 if (location.protocol === 'file:') message('Run python3 server.py, then open http://127.0.0.1:8766 in your browser.', true);
 else fetch('/api/health', { cache: 'no-store' }).then(response => response.json()).then(health => {
